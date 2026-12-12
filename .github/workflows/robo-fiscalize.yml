@@ -17,6 +17,9 @@ on:
       permitir_queda:
         description: 'Escreva sim só se você apagou respostas de propósito (libera a trava de lista menor)'
         default: 'nao'
+      trabalhadores:
+        description: 'Processos em paralelo (cada arquivo roda isolado; 4 é o seguro)'
+        default: '4'
 
 permissions:
   contents: write
@@ -46,8 +49,11 @@ jobs:
           LIMITE_ARQUIVOS: ${{ github.event.inputs.limite || '2000' }}
           PERMITIR_QUEDA: ${{ github.event.inputs.permitir_queda || 'nao' }}
           MINUTOS_MAX: '25'
-          TRABALHADORES: '10'
-        run: python automacao/robo.py
+          # Cada trabalhador é um processo. Um segmentation fault no OpenCV, no
+          # zxing ou no MuPDF mata só aquele arquivo; 10 fios no mesmo processo
+          # derrubavam a rodada inteira por volta do 20º arquivo.
+          TRABALHADORES: ${{ github.event.inputs.trabalhadores || '4' }}
+        run: python -u automacao/robo.py
       - name: Publicar
         run: |
           git config user.name "Robô Fiscalize"

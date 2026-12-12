@@ -9,20 +9,33 @@ REGRA DE PRIVACIDADE: nome, WhatsApp, nome original do arquivo e ids do Drive
 nunca são escritos em disco nem impressos no log (o repositório e os logs do
 GitHub são públicos). Eles só vão para a planilha restrita.
 """
+import os
+
+# Antes de importar OpenCV, PyMuPDF e o ONNX Runtime: cada um abre o próprio
+# pool de threads nativas. Com vários arquivos ao mesmo tempo isso corrompe
+# o heap (segmentation fault) no leitor de QR, no detector de rostos e no MuPDF.
+os.environ.setdefault('OMP_NUM_THREADS', '1')
+os.environ.setdefault('OMP_THREAD_LIMIT', '1')
+os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+os.environ.setdefault('MKL_NUM_THREADS', '1')
+
 import base64
-import concurrent.futures as cf
 import datetime as dt
 import hashlib
 import io
 import json
-import os
+import queue
 import re
+import signal
+import subprocess
 import sys
+import threading
 import time
 import unicodedata
 import urllib.parse
 
 import cv2
+cv2.setNumThreads(1)
 import numpy as np
 import requests
 import zxingcpp
@@ -48,8 +61,9 @@ try:
     from nacl.public import PublicKey, SealedBox
 except ImportError:  # pragma: no cover
     SealedBox = None
-import threading
 _SEM_OCR = threading.BoundedSemaphore(3)
+# No processo filho o stdout é o protocolo JSON; mensagens humanas vão para o stderr.
+_SAIDA_LOG = sys.stdout
 
 RAIZ = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ESTADO = os.path.join(RAIZ, 'automacao', 'estado.json')
@@ -57,7 +71,6 @@ SAIDA = os.path.join(RAIZ, 'data', 'bus', 'painel.json')
 PASTA_IMG = os.path.join(RAIZ, 'bus', 'img')
 BASE = os.path.join(RAIZ, 'data', '2t')
 VERSAO = 5  # muda quando a lógica de leitura muda (reprocessa o que não tem QR completo)
-os.environ.setdefault('OMP_THREAD_LIMIT', '1')  # tesseract com uma thread por processo
 DEPURACAO = os.path.join(RAIZ, 'automacao', 'depuracao')
 # chave pública para miniaturas de depuração criptografadas (só o Claude tem a privada)
 CHAVE_DEPURACAO = 'kcwi+vH8v9LYAXhWjtdS7ldVopqJfTO4Iknc4lU5QjE='
@@ -89,7 +102,7 @@ INTEGRIDADE = {
 
 
 def log(*a):
-    print(time.strftime('%H:%M:%S'), *a, flush=True)
+    print(time.strftime('%H:%M:%S'), *a, file=_SAIDA_LOG, flush=True)
 
 
 def h(s, n=16):
@@ -618,6 +631,175 @@ def classificar(resp, c, arqs, revisao):
     return 'ilegivel', r
 
 
+def resultado_falha(motivo):
+    """Resultado cacheável quando o arquivo não pode ser lido. Sem dado pessoal."""
+    return {'v': VERSAO, 'erro': motivo, 'qr': [], 'ocr': {}}
+
+
+class _Filho:
+    """Processo filho que lê um item por linha e responde uma linha JSON.
+
+    Se o processo morrer (segmentation fault no leitor nativo), só o item em
+    curso se perde: o pai mata o grupo, abre outro processo e segue a fila.
+    """
+
+    def __init__(self, argv):
+        self.proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
+        self.caixa = queue.Queue()
+        self.fio = threading.Thread(target=self._ler, daemon=True)
+        self.fio.start()
+        self.item = None
+        self.t0 = None
+
+    def _ler(self):
+        try:
+            for linha in self.proc.stdout:
+                self.caixa.put(linha)
+        finally:
+            self.caixa.put(None)
+
+    def enviar(self, item):
+        self.item = item
+        self.t0 = time.time()
+        try:
+            self.proc.stdin.write((str(item) + '\n').encode())
+            self.proc.stdin.flush()
+            return True
+        except (BrokenPipeError, OSError):
+            return False
+
+    def encerrar(self, matar=False):
+        if matar or self.proc.poll() is None:
+            try:
+                os.killpg(self.proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        for canal in (self.proc.stdin, self.proc.stdout):
+            try:
+                if canal:
+                    canal.close()
+            except OSError:
+                pass
+        try:
+            self.proc.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+def mapear_isolado(itens, argv, trabalhadores=2, timeout=60, parar=None):
+    """Roda cada item num processo filho. Devolve (item, estado, obj, codigo).
+
+    estado: 'ok', 'falha_nativa' ou 'tempo'. Uma falha nativa é tentada uma
+    segunda vez em processo novo; se repetir, o item é devolvido e a fila segue.
+    Se o filho encerrar com código de saída positivo, a função levanta: isso é
+    falha do programa, e os arquivos não podem ser marcados como lidos.
+    """
+    from collections import deque
+    pend = deque(itens)
+    if not pend:
+        return []
+    n = max(1, min(int(trabalhadores), len(pend)))
+    livres = [_Filho(argv) for _ in range(n)]
+    ocupados = []
+    tentativas = {}
+    saida = []
+
+    def repor(filho):
+        filho.encerrar(matar=True)
+        return _Filho(argv)
+
+    def anotar_morte(item, codigo):
+        if codigo is not None and codigo > 0:
+            raise RuntimeError(f'leitor encerrou com código {codigo}')
+        tentativas[item] = tentativas.get(item, 0) + 1
+        if tentativas[item] <= 1:
+            pend.appendleft(item)
+        else:
+            saida.append((item, 'falha_nativa', None, codigo))
+
+    try:
+        while pend or ocupados:
+            if parar and parar() and not ocupados:
+                break
+            while pend and livres and not (parar and parar()):
+                filho = livres.pop()
+                item = pend.popleft()
+                if not filho.enviar(item):
+                    codigo = filho.proc.poll()
+                    livres.append(repor(filho))
+                    anotar_morte(item, codigo)
+                    continue
+                ocupados.append(filho)
+            if not ocupados:
+                break
+            time.sleep(0.02)
+            agora = time.time()
+            seguir = []
+            for filho in ocupados:
+                try:
+                    linha = filho.caixa.get_nowait()
+                except queue.Empty:
+                    if agora - (filho.t0 or agora) >= timeout:
+                        saida.append((filho.item, 'tempo', None, None))
+                        livres.append(repor(filho))
+                    else:
+                        seguir.append(filho)
+                    continue
+                if linha is None:
+                    codigo = filho.proc.poll()
+                    if codigo is None:
+                        try:
+                            codigo = filho.proc.wait(timeout=2)
+                        except subprocess.TimeoutExpired:
+                            codigo = None
+                    livres.append(repor(filho))
+                    anotar_morte(filho.item, codigo)
+                    continue
+                try:
+                    obj = json.loads(linha.decode())
+                except (ValueError, UnicodeError):
+                    codigo = filho.proc.poll()
+                    livres.append(repor(filho))
+                    anotar_morte(filho.item, codigo if codigo is not None else -11)
+                    continue
+                saida.append((filho.item, 'ok', obj, 0))
+                livres.append(filho)
+            ocupados = seguir
+        return saida
+    finally:
+        for filho in livres + ocupados:
+            filho.encerrar(matar=True)
+
+
+def _loop_subprocesso():
+    """Lê ids pelo stdin e devolve um JSON por arquivo. Não grava o painel."""
+    global _SAIDA_LOG
+    _SAIDA_LOG = sys.stderr
+    for bruto in sys.stdin.buffer:
+        fid = bruto.decode().rstrip('\n')
+        if not fid:
+            break
+        try:
+            res, img = processar_arquivo(fid)
+            msg = {'res': res, 'img': base64.b64encode(img).decode('ascii') if img else None}
+        except PonteIndisponivel:
+            msg = {'rede': True}
+        except Exception as e:  # noqa: BLE001
+            msg = {'res': resultado_falha(type(e).__name__), 'img': None}
+        sys.stdout.buffer.write((json.dumps(msg) + '\n').encode())
+        sys.stdout.buffer.flush()
+
+
+def _argv_subprocesso():
+    return [sys.executable, '-u', os.path.abspath(__file__), '--subprocesso']
+
+
 # ----------------------------------------------------------------- principal
 def main():
     if not URL or not TOKEN:
@@ -690,38 +872,59 @@ def main():
     log(f'{len(todos)} arquivos, {len(novos)} a processar')
     imagens = {}
 
-    def tarefa(fid):
-        try:
-            return fid, *processar_arquivo(fid)
-        except PonteIndisponivel:
-            return fid, None, None  # falha de rede: tenta de novo na próxima rodada
-        except Exception as e:  # noqa: BLE001
-            return fid, {'v': VERSAO, 'erro': type(e).__name__, 'qr': [], 'ocr': {}}, None
-
     feitos = 0
     falhou = []  # downloads que falharam por rede nesta rodada (ficam na fila)
+    nativos = 0
     limite = int(os.environ.get('LIMITE_ARQUIVOS', '100000'))
     # tempo máximo de processamento por rodada: o que sobrar fica para a próxima
     prazo = time.time() + 60 * float(os.environ.get('MINUTOS_MAX', '25'))
+    timeout_arquivo = float(os.environ.get('SEGUNDOS_ARQUIVO', '720'))
     fila = novos[:limite]
-    with cf.ThreadPoolExecutor(max_workers=int(os.environ.get('TRABALHADORES', '4'))) as ex:
-        for i in range(0, len(fila), 20):
-            if time.time() > prazo:
-                log(f'tempo da rodada esgotado; {len(fila) - i} arquivos ficam para a próxima')
-                break
-            if len(falhou) >= 20:
-                log(f'ponte instável ({len(falhou)} downloads falharam); {len(fila) - i} arquivos ficam para a próxima')
-                break
-            for fid, res, img in ex.map(tarefa, fila[i:i + 20]):
-                if res is None:
-                    falhou.append(fid)
-                    continue
-                falhas_rede.pop(h(fid), None)
-                cache[h(fid)] = res
-                if img is not None:
-                    imagens[h(fid)] = img
-                feitos += 1
+    # Cada arquivo roda num processo à parte. O lote de 20 do ThreadPool antigo
+    # morria inteiro (exit 139) quando um PDF ou uma foto derrubava o OpenCV,
+    # o zxing ou o MuPDF — e, como o estado só é gravado no fim, a mesma leva
+    # de 20 voltava em toda rodada.
+    def parar():
+        return time.time() > prazo or len(falhou) >= 20
+
+    for fid, estado_item, obj, codigo in mapear_isolado(
+            fila, _argv_subprocesso(),
+            trabalhadores=int(os.environ.get('TRABALHADORES', '4')),
+            timeout=timeout_arquivo, parar=parar):
+        if estado_item == 'ok' and obj and obj.get('rede'):
+            falhou.append(fid)
+            continue
+        if estado_item == 'falha_nativa':
+            nativos += 1
+            log(f'leitor nativo caiu (código {codigo}); o arquivo foi isolado e a fila segue')
+            cache[h(fid)] = resultado_falha('falha_nativa')
+            feitos += 1
+        elif estado_item == 'tempo':
+            log('arquivo passou do tempo máximo e foi isolado; a fila segue')
+            cache[h(fid)] = resultado_falha('tempo_esgotado')
+            feitos += 1
+        else:
+            res = (obj or {}).get('res')
+            if not res:
+                falhou.append(fid)
+                continue
+            bruto = (obj or {}).get('img')
+            img = base64.b64decode(bruto) if bruto else None
+            falhas_rede.pop(h(fid), None)
+            cache[h(fid)] = res
+            if img is not None:
+                imagens[h(fid)] = img
+            feitos += 1
+        if feitos % 20 == 0:
             log(f'{feitos}/{len(novos)} arquivos processados')
+    if feitos % 20:
+        log(f'{feitos}/{len(novos)} arquivos processados')
+    if len(falhou) >= 20:
+        log(f'ponte instável ({len(falhou)} downloads falharam); o restante fica para a próxima')
+    elif time.time() > prazo and feitos + len(falhou) < len(fila):
+        log('tempo da rodada esgotado; o que falta fica para a próxima')
+    if nativos:
+        log(f'{nativos} arquivos interrompidos por falha nativa; não voltam para a fila')
     if falhou:
         log(f'{len(falhou)} arquivos sem download nesta rodada; tentam de novo na próxima')
         agora_s = time.time()
@@ -897,4 +1100,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if '--subprocesso' in sys.argv:
+        _loop_subprocesso()
+    else:
+        main()
